@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.pyc
+build/
+qd/test_out/
+installer/preview/
+*.hda
+*.img
+*.ROM
+*.rom
+.env
+data/
+*.sym

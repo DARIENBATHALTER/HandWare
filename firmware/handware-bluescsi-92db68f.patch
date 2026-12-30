@@ -1,0 +1,546 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0200dd58..1a4297a6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -144,6 +144,7 @@ set(SCSI2SD_SOURCES
+     lib/SCSI2SD/src/firmware/mode.c
+     lib/SCSI2SD/src/firmware/diagnostic.c
+     lib/SCSI2SD/src/firmware/network.c
++    lib/SCSI2SD/src/firmware/hwstream.c
+     lib/SCSI2SD/src/firmware/vendor.c
+     lib/SCSI2SD/src/firmware/geometry.c
+     lib/SCSI2SD/src/firmware/mo.c
+@@ -374,6 +375,8 @@ elseif(BLUESCSI_TARGET STREQUAL "Pico_2_DaynaPORT")
+         BLUESCSI_DAYNAPORT
+         PICO_CYW43_SUPPORTED=1
+         CYW43_PIO_CLOCK_DIV_DYNAMIC=1
++        HWS_RING_SIZE=65536     # HandWare film stream: 64 KB, five seconds of a format 2 film
++        NETWORK_PACKET_QUEUE_SIZE=40    # HandWare: 20 filled up as soon as the Mac was busy for a third of a second
+     )
+     target_link_libraries(BlueSCSI PRIVATE pico_cyw43_arch_poll pico_async_context_poll)
+     set_target_properties(BlueSCSI PROPERTIES OUTPUT_NAME "BlueSCSI_Pico_2_DaynaPORT")
+@@ -538,7 +541,7 @@ target_include_directories(BlueSCSI_bootloader PRIVATE
+ # Get main target's compile definitions, filter out network-related ones for bootloader
+ get_target_property(MAIN_DEFINES BlueSCSI COMPILE_DEFINITIONS)
+ set(BOOTLOADER_DEFINES ${MAIN_DEFINES})
+-list(FILTER BOOTLOADER_DEFINES EXCLUDE REGEX "BLUESCSI_NETWORK|BLUESCSI_DAYNAPORT|BLUESCSI_RM2|CYW43_PIO_CLOCK_DIV_DYNAMIC|PICO_CYW43_SUPPORTED")
++list(FILTER BOOTLOADER_DEFINES EXCLUDE REGEX "HWS_RING_SIZE|BLUESCSI_NETWORK|BLUESCSI_DAYNAPORT|BLUESCSI_RM2|CYW43_PIO_CLOCK_DIV_DYNAMIC|PICO_CYW43_SUPPORTED")
+ target_compile_definitions(BlueSCSI_bootloader PRIVATE
+     ${BOOTLOADER_DEFINES}
+     BLUESCSI_BOOTLOADER_MAIN
+diff --git a/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform_network.cpp b/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform_network.cpp
+index 956675c3..af7b778a 100644
+--- a/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform_network.cpp
++++ b/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform_network.cpp
+@@ -22,10 +22,16 @@
+ #include "BlueSCSI_settings.h"
+ #include <scsi.h>
+ #include <network.h>
++#ifdef HWS_RING_SIZE
++#include <hwstream.h>
++#endif
+ 
+ extern "C" {
+ 
+ #include <cyw43.h>
++#ifdef HWS_RING_SIZE
++#include <cyw43_internal.h>
++#endif
+ #include <pico/cyw43_arch.h>
+ #include <pico/unique_id.h>
+ 
+@@ -149,6 +155,8 @@ int platform_network_init(char *mac)
+ 	// setting the MAC requires libpico to be compiled with CYW43_USE_OTP_MAC=0
+ 	memcpy(cyw43_state.mac, mac, sizeof(cyw43_state.mac));
+ 	cyw43_arch_enable_sta_mode();
++	// HandWare: radio always awake. The SDK default power save adds seconds to every round trip.
++	cyw43_wifi_pm(&cyw43_state, cyw43_pm_value(CYW43_NO_POWERSAVE_MODE, 20, 1, 1, 1));
+ 
+ 	cyw43_wifi_get_mac(&cyw43_state, CYW43_ITF_STA, read_mac);
+ 	char mac_hex_string[4*6] = {0};
+@@ -224,6 +232,14 @@ bool platform_network_wifi_join(char *ssid, char *password, bool reconnect)
+ 	return (ret == 0);
+ }
+ 
++#ifdef HWS_RING_SIZE
++static bool hws_radio_ready()
++{
++	const cyw43_int_t *ll = (const cyw43_int_t *)&cyw43_state.cyw43_ll;
++	return !ll->wlan_flow_control && ll->wwd_sdpcm_last_bus_data_credit != ll->wwd_sdpcm_packet_transmit_sequence_number;
++}
++#endif
++
+ void platform_network_poll()
+ {
+ 	static int last_network_status = CYW43_LINK_DOWN;
+@@ -289,6 +305,19 @@ void platform_network_poll()
+ 
+ 	last_network_status = status;
+ 	cyw43_arch_poll();
++
++#ifdef HWS_RING_SIZE
++	// HandWare film stream: its few small frames go out from here and from nowhere else, and only
++	// when the radio takes one at once. (Without a credit the driver would wait up to a second and
++	// throw away what arrives meanwhile, the Mac's packets too.) Failures are not logged.
++	if (hws_active() && status == CYW43_LINK_JOIN && hws_radio_ready())
++	{
++		uint8_t frame[HWS_FRAME_MAX];
++		size_t len = hws_poll(frame, cyw43_state.mac, platform_millis());
++		if (len)
++			cyw43_send_ethernet(&cyw43_state, CYW43_ITF_STA, len, frame, false);
++	}
++#endif
+ }
+ 
+ int platform_network_send(uint8_t *buf, size_t len)
+@@ -485,6 +514,10 @@ int cyw43_tcpip_link_status(cyw43_t *self, int itf)
+ 
+ void cyw43_cb_process_ethernet(void *cb_data, int itf, size_t len, const uint8_t *buf)
+ {
++#ifdef HWS_RING_SIZE
++	if (hws_input(buf, len, platform_millis()))
++		return;
++#endif
+ 	scsiNetworkEnqueue(buf, len);
+ }
+ 
+diff --git a/lib/SCSI2SD/src/firmware/hwstream.c b/lib/SCSI2SD/src/firmware/hwstream.c
+new file mode 100644
+index 00000000..e2332b57
+--- /dev/null
++++ b/lib/SCSI2SD/src/firmware/hwstream.c
+@@ -0,0 +1,236 @@
++/* HandWare film stream. hwstream.h says what and why. */
++#include "hwstream.h"
++#include <string.h>
++
++#define CHUNKS   (HWS_RING_SIZE / HWS_CHUNK)
++#define UNKNOWN  0xFFFFFFFFu
++_Static_assert(HWS_RING_SIZE % HWS_BLOCK == 0 && CHUNKS <= 128 && CHUNKS >= 16, "ring size");
++
++#define ACK_EVERY   4u      /* say so after this many new chunks */
++#define GAP_MS      8u      /* a hole is reported at once, then this often */
++#define LAST_MS     8u      /* fewer than that came, and then nothing more */
++#define ASK_MS      40u     /* something is missing and the server is talking */
++#define ASK_SLOW_MS 150u    /* it is silent (still encoding, or away) */
++#define KEEP_MS     500u    /* nothing is missing: only a sign of life */
++#define ARP_MS      150u
++#define BYE         3u      /* goodbyes sent, the server's time-out does the rest */
++
++static uint8_t ring[HWS_RING_SIZE] __attribute__((aligned(4)));
++
++static struct {
++	uint8_t  state;
++	uint8_t  known;         /* the server's Ethernet address is known */
++	uint8_t  ours;          /* a stream was open once: its late chunks are still ours */
++	uint8_t  bye;
++	uint8_t  hole;          /* a chunk came out of turn since the last WANT */
++	uint8_t  token[8];
++	uint8_t  peer[6];
++	uint32_t srv, me;       /* IP addresses */
++	uint16_t port;
++	uint16_t ident;
++	uint32_t keep;          /* bytes before this were given back; a multiple of 8 KB */
++	uint32_t next;          /* chunks before this are all here */
++	uint32_t end;           /* chunks in the film, or UNKNOWN */
++	uint32_t have[4];       /* by chunk number modulo CHUNKS; always clear below `next` */
++	uint32_t echo;
++	uint32_t fresh;         /* chunks since the last WANT */
++	uint32_t limited;       /* the limit last told */
++	uint32_t t_want, t_data, t_scsi;
++	uint32_t got, dup, holes, wants, silence;
++} s;
++
++static uint32_t r4(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
++static uint16_t r2(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
++static void w4(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
++static void w2(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
++
++static int  has(uint32_t c)   { uint32_t i = c % CHUNKS; return (s.have[i >> 5] >> (i & 31)) & 1; }
++static void mark(uint32_t c)  { uint32_t i = c % CHUNKS; s.have[i >> 5] |= 1u << (i & 31); }
++static void clear(uint32_t c) { uint32_t i = c % CHUNKS; s.have[i >> 5] &= ~(1u << (i & 31)); }
++
++static uint32_t limit(void)
++{
++	uint32_t l = s.keep / HWS_CHUNK + CHUNKS;
++	return l > s.end ? s.end : l;
++}
++
++/* ones' complement sum of big endian words */
++static uint32_t sum(const uint8_t *p, size_t n, uint32_t a)
++{
++	while (n > 1) { a += (uint32_t)((p[0] << 8) | p[1]); p += 2; n -= 2; }
++	if (n) a += (uint32_t)(p[0] << 8);
++	return a;
++}
++static uint16_t fold(uint32_t a) { while (a >> 16) a = (a & 0xffff) + (a >> 16); return (uint16_t)a; }
++
++/* ---- SCSI ---- */
++
++/* 0 'HWS1'  4 server ip.L  8 server port.W  10 0.W  12 the Mac's ip.L  16 token[8]
++ * 24 first byte wanted.L (a multiple of 8192)  28 0.L */
++int hws_open(const uint8_t *p, size_t n, uint32_t now)
++{
++	if (n < HWS_OPEN_LEN || memcmp(p, "HWS1", 4) != 0) return 0;
++	if (r4(p + 4) == 0 || r4(p + 12) == 0 || r2(p + 8) == 0 || (r4(p + 24) & (HWS_BLOCK - 1))) return 0;
++	memset(&s, 0, sizeof s);
++	s.srv = r4(p + 4); s.port = r2(p + 8); s.me = r4(p + 12);
++	memcpy(s.token, p + 16, 8);
++	s.keep = r4(p + 24);
++	s.next = s.keep / HWS_CHUNK;
++	s.end = UNKNOWN;
++	s.ours = 1;
++	s.state = HWS_SEEKING;
++	s.t_scsi = s.t_data = now;
++	s.t_want = now - 1000;
++	return 1;
++}
++
++void hws_close(void)
++{
++	if (s.state == HWS_CLOSED) return;
++	s.state = HWS_CLOSED;
++	s.bye = s.known ? BYE : 0;
++}
++
++/* 0 'HWS1'  4 version  5 state  6 0.W  8 given back.L  12 here (contiguous bytes, from 0).L
++ * 16 end.L  20 ring size.L  24 chunks.L  28 duplicates.L  32 holes.L  36 WANTs.L
++ * 40 longest silence, ms.L  44 since the last chunk, ms.L */
++size_t hws_state(uint8_t *out, size_t room, uint32_t now)
++{
++	uint8_t b[HWS_STATE_LEN];
++	size_t n = room < sizeof b ? room : sizeof b;
++	s.t_scsi = now;
++	memset(b, 0, sizeof b);
++	memcpy(b, "HWS1", 4);
++	b[4] = 1; b[5] = s.state;
++	w4(b + 8, s.keep);
++	w4(b + 12, s.next * HWS_CHUNK);
++	w4(b + 16, s.end == UNKNOWN ? UNKNOWN : s.end * HWS_CHUNK);
++	w4(b + 20, HWS_RING_SIZE);
++	w4(b + 24, s.got); w4(b + 28, s.dup); w4(b + 32, s.holes); w4(b + 36, s.wants);
++	w4(b + 40, s.silence);
++	w4(b + 44, now - s.t_data);
++	memcpy(out, b, n);
++	return n;
++}
++
++const uint8_t *hws_read(uint32_t pos, uint32_t n, uint32_t now)
++{
++	uint32_t at = pos % HWS_RING_SIZE;
++	s.t_scsi = now;
++	if (s.state != HWS_RUNNING && s.state != HWS_WHOLE) return NULL;
++	if (n == 0 || pos < s.keep || pos > s.next * HWS_CHUNK || n > s.next * HWS_CHUNK - pos || n > HWS_RING_SIZE - at) return NULL;
++	s.keep = pos - pos % HWS_BLOCK;
++	return ring + at;
++}
++
++/* ---- network ---- */
++
++int hws_active(void) { return s.state != HWS_CLOSED || s.bye; }
++
++static void chunk(const uint8_t *p, size_t n, uint32_t now)
++{
++	uint32_t c, end, stamp;
++	if (n < 28 || memcmp(p, "HWSd", 4) != 0 || memcmp(p + 4, s.token, 8) != 0) return;
++	if (s.state != HWS_RUNNING && s.state != HWS_SEEKING) return;
++	c = r4(p + 12); end = r4(p + 16); stamp = r4(p + 20);
++	if (r2(p + 26) & 1) { s.state = HWS_REFUSED; return; }
++	if (end != UNKNOWN && s.end == UNKNOWN && end % HWS_BLOCK == 0 && end / HWS_CHUNK >= s.next) s.end = end / HWS_CHUNK;
++	if ((int32_t)(stamp - s.echo) > 0 || s.echo == 0) s.echo = stamp;
++	if (r2(p + 24) == HWS_CHUNK && n >= 28 + HWS_CHUNK) {
++		if (now - s.t_data > s.silence && s.got) s.silence = now - s.t_data;
++		s.t_data = now;
++		if (c < s.next || (c < limit() && has(c))) { s.dup++; s.hole = 1; }      /* our WANT was lost: say it again */
++		else if (c < limit()) {
++			memcpy(ring + (c % CHUNKS) * HWS_CHUNK, p + 28, HWS_CHUNK);
++			mark(c);
++			s.got++; s.fresh++;
++			if (c != s.next) { if (!has(c - 1)) { s.holes++; s.hole = 1; } }
++			while (s.next < limit() && has(s.next)) clear(s.next++);
++		}
++	}
++	if (s.end != UNKNOWN && s.next >= s.end) { s.state = HWS_WHOLE; s.t_want = now - KEEP_MS; }
++}
++
++int hws_input(const uint8_t *f, size_t len, uint32_t now)
++{
++	const uint8_t *ip, *u;
++	uint32_t hl, tot, ul;
++	if (!s.ours || len < 34) return 0;
++	if (f[12] == 0x08 && f[13] == 0x06) {              /* ARP: watch, never take */
++		if (len >= 42 && r4(f + 28) == s.srv && !(f[22] & 1)) { memcpy(s.peer, f + 22, 6); s.known = 1; }
++		return 0;
++	}
++	if (f[12] != 0x08 || f[13] != 0x00) return 0;
++	ip = f + 14;
++	if ((ip[0] >> 4) != 4 || r4(ip + 12) != s.srv || r4(ip + 16) != s.me) return 0;
++	if (!s.known && !(f[6] & 1)) { memcpy(s.peer, f + 6, 6); s.known = 1; }        /* the way back to the server */
++	hl = (ip[0] & 15u) * 4u; tot = r2(ip + 2);
++	if (ip[9] != 17 || hl < 20 || tot < hl + 8 || 14 + tot > len || (r2(ip + 6) & 0x3fff)) return 0;
++	u = ip + hl; ul = r2(u + 4);
++	if (r2(u + 2) != HWS_PORT || r2(u) != s.port || ul < 8 || hl + ul > tot) return 0;
++	if (r2(u + 6)) {                                   /* from here on it is ours, good or bad */
++		uint32_t a = sum(ip + 12, 8, 17u + ul);
++		if (fold(sum(u, ul, a)) != 0xffff) return 1;
++	}
++	if (s.state != HWS_CLOSED) chunk(u + 8, ul - 8, now);
++	return 1;
++}
++
++static size_t arp(uint8_t *o, const uint8_t mac[6])
++{
++	memset(o, 0, 60);
++	memset(o, 0xff, 6); memcpy(o + 6, mac, 6);
++	o[12] = 8; o[13] = 6; o[15] = 1; o[16] = 8; o[18] = 6; o[19] = 4; o[21] = 1;
++	memcpy(o + 22, mac, 6); w4(o + 28, s.me); w4(o + 38, s.srv);
++	return 60;
++}
++
++static size_t want(uint8_t *o, const uint8_t mac[6], uint32_t flags)
++{
++	uint8_t *ip = o + 14, *u = ip + 20, *p = u + 8;
++	uint32_t i, l = limit(), c;
++	memset(o, 0, 14 + 20 + 8 + 48);
++	memcpy(o, s.peer, 6); memcpy(o + 6, mac, 6); o[12] = 8;
++	ip[0] = 0x45; w2(ip + 2, 20 + 8 + 48); w2(ip + 4, ++s.ident); ip[6] = 0x40; ip[8] = 64; ip[9] = 17;
++	w4(ip + 12, s.me); w4(ip + 16, s.srv);
++	w2(ip + 10, (uint16_t)~fold(sum(ip, 20, 0)));
++	w2(u, HWS_PORT); w2(u + 2, s.port); w2(u + 4, 8 + 48);
++	memcpy(p, "HWSw", 4); memcpy(p + 4, s.token, 8);
++	w4(p + 12, ++s.wants); w4(p + 16, s.next); w4(p + 20, l); w4(p + 24, s.echo);
++	for (i = 0; i < CHUNKS && (c = s.next + i) < l; i++)
++		if (has(c)) p[28 + (i >> 3)] |= (uint8_t)(0x80 >> (i & 7));
++	w2(p + 44, s.dup > 0xffff ? 0xffff : s.dup);
++	w2(p + 46, flags);
++	i = (uint16_t)~fold(sum(u, 8 + 48, sum(ip + 12, 8, 17 + 8 + 48)));
++	w2(u + 6, i ? i : 0xffff);
++	return 14 + 20 + 8 + 48;
++}
++
++size_t hws_poll(uint8_t *o, const uint8_t mac[6], uint32_t now)
++{
++	uint32_t since = now - s.t_want, every;
++	int due;
++	if (s.state == HWS_CLOSED) {
++		if (!s.bye || since < 20) return 0;
++		s.bye--; s.t_want = now;
++		return want(o, mac, 1);
++	}
++	if (now - s.t_scsi > HWS_IDLE_MS && (int32_t)(now - s.t_scsi) > 0) { hws_close(); return 0; }
++	if (s.state == HWS_REFUSED) return 0;
++	if (s.state == HWS_SEEKING) {
++		if (s.known) s.state = HWS_RUNNING;
++		else {
++			if (since < ARP_MS) return 0;
++			s.t_want = now;
++			return arp(o, mac);
++		}
++	}
++	if (s.state == HWS_WHOLE || s.next >= limit()) every = KEEP_MS;
++	else every = now - s.t_data < 500 ? ASK_MS : ASK_SLOW_MS;
++	due = since >= every || s.fresh >= ACK_EVERY || (s.hole && since >= GAP_MS) || (s.fresh && now - s.t_data >= LAST_MS);
++	/* 8 KB were given back: the server may go on */
++	if (s.state == HWS_RUNNING && limit() - s.limited >= HWS_BLOCK / HWS_CHUNK) due = 1;
++	if (!due) return 0;
++	s.t_want = now; s.fresh = 0; s.hole = 0; s.limited = limit();
++	return want(o, mac, 0);
++}
+diff --git a/lib/SCSI2SD/src/firmware/hwstream.h b/lib/SCSI2SD/src/firmware/hwstream.h
+new file mode 100644
+index 00000000..79b2536d
+--- /dev/null
++++ b/lib/SCSI2SD/src/firmware/hwstream.h
+@@ -0,0 +1,68 @@
++/* HandWare film stream: the adapter fetches a film over Wi-Fi by itself and hands it to the
++ * Mac as SCSI data. The Mac's network stack never sees a byte of it.
++ *
++ * This file and hwstream.c know nothing of the BlueSCSI: no SD card, no log, no timers, no
++ * allocation. network.c gives them SCSI commands, BlueSCSI_platform_network.cpp gives them
++ * frames and the time. The same two files run in the emulated SE and in the unit tests.
++ *
++ * SCSI, on the DaynaPORT's own id, under the Wi-Fi opcode 0x1C (6 byte commands):
++ *   1C 10 00 00 nn 00   STATE  -> up to 48 bytes, see hws_state()
++ *   1C 11 00 00 20 00   OPEN   <- 32 bytes, see hws_open()
++ *   1C 12 pp pp nn 00   READ   -> nn sectors of 512 from byte pppp * 2048. All of them or, when
++ *                                they are not here yet, CHECK CONDITION and no data.
++ *                                Reading at P gives back the space of all 8 KB blocks before P,
++ *                                so the block being read can always be read again.
++ *   1C 13 00 00 00 00   CLOSE
++ * A firmware without this answers all of them with GOOD and no data.
++ *
++ * UDP, all numbers big endian. The adapter borrows the Mac's address and a port of its own.
++ *   WANT, adapter -> server, 48 bytes
++ *     0 'HWSw'  4 token[8]  12 number.L  16 next.L  20 limit.L  24 echo.L
++ *     28 bitmap[16]  44 duplicates.W  46 flags.W (1: goodbye)
++ *     "everything before chunk `next` is here; of the following 128 those whose bit is set; send
++ *     nothing at or past `limit`". echo: the newest stamp seen on a DATA.
++ *   DATA, server -> adapter, 28 bytes and 1024 of film
++ *     0 'HWSd'  4 token[8]  12 chunk.L  16 end.L (bytes; FFFFFFFF not known yet)  20 stamp.L
++ *     24 length.W (1024, or 0: only `end` counts)  26 flags.W (1: no such film)
++ * All cleverness (pace, what to send again) is the server's, so it can change without a flash. */
++#ifndef HWSTREAM_H
++#define HWSTREAM_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define HWS_CHUNK      1024u
++#define HWS_BLOCK      8192u
++#ifndef HWS_RING_SIZE
++#define HWS_RING_SIZE  (112u * 1024u)      /* whole blocks, 128 chunks at most */
++#endif
++#define HWS_PORT       49186u              /* the adapter's own UDP port at the Mac's address */
++#define HWS_FRAME_MAX  96u                 /* the largest frame hws_poll() makes */
++#define HWS_IDLE_MS    30000u              /* no SCSI command for this long: the Mac has gone */
++
++#define HWS_CMD_STATE  0x10                /* cdb[1] under SCSI_NETWORK_WIFI_CMD */
++#define HWS_CMD_OPEN   0x11
++#define HWS_CMD_READ   0x12
++#define HWS_CMD_CLOSE  0x13
++#define HWS_OPEN_LEN   32
++#define HWS_STATE_LEN  48
++
++enum { HWS_CLOSED = 0, HWS_SEEKING = 1, HWS_RUNNING = 2, HWS_WHOLE = 3, HWS_REFUSED = 4 };
++
++/* SCSI side */
++int            hws_open(const uint8_t *p, size_t n, uint32_t now);         /* 1: understood */
++void           hws_close(void);
++size_t         hws_state(uint8_t *out, size_t room, uint32_t now);
++const uint8_t *hws_read(uint32_t pos, uint32_t n, uint32_t now);           /* NULL: not here */
++
++/* network side */
++int            hws_active(void);
++int            hws_input(const uint8_t *frame, size_t len, uint32_t now);  /* 1: it was ours */
++size_t         hws_poll(uint8_t *out, const uint8_t mac[6], uint32_t now); /* a frame to send, or 0 */
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/lib/SCSI2SD/src/firmware/network.c b/lib/SCSI2SD/src/firmware/network.c
+index e15501f2..953a640b 100644
+--- a/lib/SCSI2SD/src/firmware/network.c
++++ b/lib/SCSI2SD/src/firmware/network.c
+@@ -22,6 +22,9 @@
+ #include "scsiPhy.h"
+ #include "config.h"
+ #include "network.h"
++#ifdef HWS_RING_SIZE
++#include "hwstream.h"
++#endif
+ 
+ extern int platform_network_send(uint8_t *buf, size_t len);
+ 
+@@ -214,6 +217,66 @@ void scsiNetworkWifiJoin(uint32_t size)
+ 	scsiDev.phase = STATUS;
+ }
+ 
++#ifdef HWS_RING_SIZE
++// HandWare film stream, see hwstream.h. Nothing here logs: a log line would end up on the SD card.
++static void scsiNetworkStream(void)
++{
++	const uint32_t now = s2s_getTime_ms();
++
++	switch (scsiDev.cdb[1]) {
++	case HWS_CMD_STATE:
++		scsiDev.dataLen = hws_state(scsiDev.data, scsiDev.cdb[4], now);
++		scsiDev.phase = scsiDev.dataLen ? DATA_IN : STATUS;
++		return;
++
++	case HWS_CMD_OPEN:
++	{
++		uint8_t req[HWS_OPEN_LEN];
++		int parityError = 0;
++		if (scsiDev.cdb[4] != HWS_OPEN_LEN)
++			break;
++		scsiEnterPhase(DATA_OUT);
++		scsiRead(req, sizeof(req), &parityError);
++		if (parityError || scsiDev.resetFlag || !hws_open(req, sizeof(req), now))
++			break;
++		scsiDev.status = GOOD;
++		scsiDev.phase = STATUS;
++		return;
++	}
++
++	case HWS_CMD_READ:
++	{
++		const uint32_t len = scsiDev.cdb[4] * 512u;
++		const uint8_t *p = hws_read(((scsiDev.cdb[2] << 8) + scsiDev.cdb[3]) * 2048u, len, now);
++		if (!p)
++			break;
++		// Straight from the ring: chunks that arrive meanwhile never touch the block being read.
++		scsiEnterPhase(DATA_IN);
++		scsiStartWrite(p, len);
++		while (!scsiIsWriteFinished(NULL) && !scsiDev.resetFlag)
++		{
++			platform_poll();
++		}
++		scsiFinishWrite();
++		scsiDev.status = GOOD;
++		scsiDev.phase = STATUS;
++		return;
++	}
++
++	case HWS_CMD_CLOSE:
++		hws_close();
++		scsiDev.status = GOOD;
++		scsiDev.phase = STATUS;
++		return;
++	}
++
++	scsiDev.target->sense.code = ILLEGAL_REQUEST;
++	scsiDev.target->sense.asc = INVALID_FIELD_IN_CDB;
++	scsiDev.status = CHECK_CONDITION;
++	scsiDev.phase = STATUS;
++}
++#endif
++
+ int scsiNetworkCommand()
+ {
+ 	int parityError, done, idx, total;
+@@ -475,6 +538,14 @@ int scsiNetworkCommand()
+ 		case SCSI_NETWORK_WIFI_CMD_JOIN:
+ 			scsiNetworkWifiJoin(size);
+ 			break;
++#ifdef HWS_RING_SIZE
++		case HWS_CMD_STATE:
++		case HWS_CMD_OPEN:
++		case HWS_CMD_READ:
++		case HWS_CMD_CLOSE:
++			scsiNetworkStream();
++			break;
++#endif
+ 		}
+ 		break;
+ 	}
+@@ -493,6 +564,15 @@ int scsiNetworkEnqueue(const uint8_t *buf, size_t len)
+ 		return 0;
+ 	}
+ 
++	// HandWare: a full queue refuses the new packet and keeps the ones that wait. Letting the writer
++	// catch up with the reader made the queue look empty: every waiting packet was lost at once.
++	// The slot before readIndex may still be on its way over SCSI, so it is not touched either.
++	if ((scsiNetworkInboundQueue.writeIndex + 1) % NETWORK_PACKET_QUEUE_SIZE == scsiNetworkInboundQueue.readIndex)
++	{
++		DBGMSG_F("%s: inbound queue is full, dropping one packet", __func__);
++		return 0;
++	}
++
+ 	memcpy(scsiNetworkInboundQueue.packets[scsiNetworkInboundQueue.writeIndex], buf, len);
+ 
+ 	if (len < 60) {
+@@ -514,11 +594,6 @@ int scsiNetworkEnqueue(const uint8_t *buf, size_t len)
+ 	else
+ 		scsiNetworkInboundQueue.writeIndex++;
+ 
+-	if (scsiNetworkInboundQueue.writeIndex == scsiNetworkInboundQueue.readIndex)
+-	{
+-		DBGMSG_F("%s: dropping packets in ring, write index caught up to read index", __func__);
+-	}
+-
+ 	return 1;
+ }
+ 
