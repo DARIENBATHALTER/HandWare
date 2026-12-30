@@ -26,7 +26,7 @@ The old computer doesn't run the AI. A modern one on your network does the think
 | **The web** | A real browser, live, with your mouse and keyboard |
 | **Music and films** | From your Plex server, with sound. Episodes play on by themselves. |
 | **MIDI** | Game music from vgmusic.com, played by the old computer itself |
-| **PlayStation 5** | Yes, really. An experiment. |
+| **PlayStation 5** | Stream PlayStation via Chiaki (Experimental - Optional Setup) |
 | **Weather, photographs, a clock** | The home screen |
 
 <img src="docs/page.png" width="49%" alt="A page about Saturn"> <img src="docs/tool.png" width="49%" alt="A metronome it built in a minute">
