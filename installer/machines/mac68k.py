@@ -18,9 +18,9 @@ FIRMWARE = os.path.join(REPO, "firmware", "HandWare_BlueSCSI_v2_Pico2W.uf2")
 def step_mac(ui, st):
     ui.wait("Your Mac", "Your Mac", [
         ("What you need", INK), "",
-        "■ A 68k Macintosh with a SCSI port: Plus, SE, SE/30, Classic, LC, II series, and friends.",
+        "■ A 68k Macintosh with a SCSI port: Plus, SE, Classic, LC. The SE/30 and the II line should work, but are not tested.",
         "■ System 7 (7.0 to 7.6.1) on its boot disk.",
-        "■ At least 2.5 MB of memory. 4 MB or more is better.",
+        "■ At least 2 MB of memory. 2.5 MB or more for films, PlayStation and the live web.",
         "■ A BlueSCSI v2 with a Pico 2 W, and an SD card. (With the older Pico W everything works but the live screen: see firmware/README.md.)",
         "■ A 2.4 GHz Wi-Fi network. The BlueSCSI can't see 5 GHz.", "",
         ("No System 7 disk yet? Infinite Mac (infinitemac.org) can build one in your browser: boot 7.1, drag the System Folder onto 'Saved HD', and save the disk image as a .hda. That becomes your boot disk.", MID)])

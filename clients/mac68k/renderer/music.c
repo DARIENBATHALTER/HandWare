@@ -36,12 +36,13 @@
 #define AU_SILENCE  0x80          /* 8-bit UNSIGNED PCM: 0x80 = silence           */
 #define PB_BYTES    8192L         /* one play buffer == one wire chunk (~0.368s)  */
 #define NUM_PB      6             /* ~2.2s of channel-queue runway (modal stalls) */
+static short gNumPB = NUM_PB;         /* 3 where memory is short                      */
 #define RING_SZ     262144L       /* power of two (~11.8s @22kHz) -- the PROVEN
                                    * size; 512K + a bigger SIZE partition hung
                                    * the splash on real hardware (v9.2).       */
 static long gRingSz = RING_SZ;        /* v23: a streamed song (tune.c) needs only 64K of it */
 #define RING_MASK   (gRingSz - 1)
-#define PRIME_BYTES (PB_BYTES * NUM_PB)   /* buffer this much before first sound  */
+#define PRIME_BYTES (PB_BYTES * gNumPB)   /* buffer this much before first sound  */
 #define kBufferCmd    81          /* 0x51 -- absolute SoundHeaderPtr, no offset   */
 #define kCallBackCmd  13
 #define kSampledSynth 5
@@ -122,7 +123,7 @@ unsigned long audioRingFree(void) { return gActive ? ringFree() : gRingSz; }
 Boolean audioActive(void)  { return gActive; }
 void    audioSetLast(void) { gLastSeen = true; }
 Boolean audioSawLast(void) { return gLastSeen; }
-Boolean audioFinished(void){ return gActive && gLastSeen && ringLen() == 0 && gDry > NUM_PB; }   /* v23: and the queue has played out: it used to cut the last 2 s */
+Boolean audioFinished(void){ return gActive && gLastSeen && ringLen() == 0 && gDry > gNumPB; }   /* v23: and the queue has played out: it used to cut the last 2 s */
 
 /* ---- THE ISR. INTERRUPT TIME. State ONLY via userInfo. One byte store. ---- */
 static pascal void audioCB(SndChannelPtr c, SndCommand *cmd) {
@@ -157,13 +158,13 @@ static void refill(short i) {
 }
 
 /* ---- allocate the channel, ring, and all play buffers up front. ---- */
-static OSErr startWith(long ring) {
+static OSErr startWith(long ring, short bufs) {
     OSErr e = noErr; short i;
     if (gActive) return noErr;
-    gRingSz = ring;
+    gRingSz = ring; gNumPB = bufs;
     gRing = NewPtr(gRingSz);
     if (!gRing) e = memFullErr;
-    for (i = 0; i < NUM_PB && e == noErr; i++) {
+    for (i = 0; i < gNumPB && e == noErr; i++) {
         gPB[i] = NewPtr((long)sizeof(SoundHeader) - 1 + PB_BYTES);
         if (!gPB[i]) e = memFullErr;
         gCtx.freeflag[i] = 0;
@@ -180,8 +181,9 @@ static OSErr startWith(long ring) {
     gActive = true;
     return noErr;
 }
-OSErr audioStart(void)      { return startWith(RING_SZ); }
-OSErr audioStartSmall(void) { return startWith(65536L); }
+#define CHAIN(ring,bufs) ((ring) + (bufs) * (PB_BYTES + (long)sizeof(SoundHeader)) + 6000L)      /* and the channel */
+OSErr audioStart(void)      { return FreeMem() < CHAIN(RING_SZ, NUM_PB) ? audioStartSmall() : startWith(RING_SZ, NUM_PB); }
+OSErr audioStartSmall(void) { return FreeMem() < CHAIN(65536L, NUM_PB) ? startWith(32768L, 3) : startWith(65536L, NUM_PB); }
 
 /* ---- call each main-loop iteration until true: prime, then seed all buffers ---- */
 Boolean audioTryStart(void) {
@@ -189,7 +191,7 @@ Boolean audioTryStart(void) {
     if (!gActive) return false;
     if (gPlaying) return true;
     if (ringLen() < PRIME_BYTES && !gLastSeen) return false;  /* keep buffering  */
-    for (i = 0; i < NUM_PB; i++) refill(i);                    /* seed the queue  */
+    for (i = 0; i < gNumPB; i++) refill(i);                    /* seed the queue  */
     gPlaying = true;
     return true;
 }
@@ -199,7 +201,7 @@ Boolean audioTryStart(void) {
 void audioPump(void) {
     short i;
     if (!gPlaying) return;
-    for (i = 0; i < NUM_PB; i++) {
+    for (i = 0; i < gNumPB; i++) {
         if (gCtx.freeflag[i]) { gCtx.freeflag[i] = 0; BARRIER(); refill(i); }
     }
 }

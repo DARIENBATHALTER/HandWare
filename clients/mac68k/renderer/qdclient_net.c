@@ -162,6 +162,7 @@ static unsigned short gHostPort = HOST_PORT;
 #define QD_STR2(x) #x
 #define QD_STR(x)  QD_STR2(x)
 #define HELLO_MSG  "HELLO " QD_STR(PROTO_VERSION) " macmidi fast tune grow film film2 udp direct glass songs\n"   /* grow (v23): the round ask box; fast (v20): silent TYPE, empty "unchanged" frames, OP_BLITZ */
+#define HELLO_SMALL "HELLO " QD_STR(PROTO_VERSION) " macmidi fast tune grow udp songs small\n"     /* 2 MB: neither films nor the live glass fit */
 
 /* Menu resource ids */
 #define MENU_APPLE 128
@@ -2736,7 +2737,16 @@ static Boolean optionHeld(void) {
 /* Connect / reconnect.                                                */
 /* ================================================================== */
 
+/* Is there room for a film? Asked once, at the first connection, when nothing is playing yet and MacTCP has its share.
+ * film.c takes 8 + 34 K, 48 K at least for pictures and 130 K for the sound; where the Sound Manager plays, 56 K and a
+ * screen of its own (22 K) besides. The rest stays free for pages. */
+static Boolean small(void) {
+    static short s = -1;
+    if (s < 0) s = MaxBlock() < (gFastScr && hwDirect() ? 256L : 336L) * 1024;
+    return s;
+}
 static void netConnect(void) {
+    const char *hello;
     OSErr e;
     short tries;
 
@@ -2771,17 +2781,18 @@ static void netConnect(void) {
     if (recv_frame(4) == FR_DEAD) { (void)netDead(); return; }
 
     /* Announce protocol version; draw the frame it answers with. */
+    hello = small() ? HELLO_SMALL : HELLO_MSG;
     if (gLostAt) {
         /* v23: coming back after a drop. The server hands us our session again (the
          * screen, the tabs, the song) and logs why we were away. */
         char h[96]; short n = 0;
-        n = appendStr(h, n, HELLO_MSG) - 1;
+        n = appendStr(h, n, hello) - 1;
         n = appendStr(h, n, " again="); n = appendDec(h, n, tries);
         n = appendStr(h, n, " err=");   if (gLostErr < 0) h[n++] = '-'; n = appendDec(h, n, gLostErr < 0 ? -(long)gLostErr : gLostErr);
         n = appendStr(h, n, " secs=");  n = appendDec(h, n, (TickCount() - gLostAt) / 60);
         h[n++] = '\n';
         if (send_event(h, n)) (void)recv_frame(4);
-    } else if (send_event(HELLO_MSG, (short)(sizeof(HELLO_MSG) - 1))) {
+    } else if (send_event(hello, (short)strlen(hello))) {
         (void)recv_frame(4);
     }
     if (gNetState != NET_UP) return;         /* gTries is netDead's: see there      */

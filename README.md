@@ -39,7 +39,8 @@ A modern Mac to run the server, on the same network as the old computer, and an 
 
 **For a Macintosh**
 
-- A 68k Macintosh with SCSI and System 7, with 2.5 MB of memory or more. **It is built and tested on a Macintosh SE with 4 MB.** Other models should work, and I'd love to hear how they do.
+- A 68k Macintosh with SCSI and System 7. **It is built and tested on a real Macintosh SE with 4 MB.** The Plus, SE FDHD, Classic, LC and LC II are tested in emulation. The SE/30 and the II line should work too, and I'd love to hear how they do. The 128K and 512K can't: they have no SCSI.
+- 2 MB of memory for pages, music and the web as screenshots. 2.5 MB for everything, with films, PlayStation and the live web. If a 2 MB Mac won't connect, take out the extensions you don't need, like AppleShare and the printers.
 - A [BlueSCSI v2](https://bluescsi.com) with a **Pico 2 W**, for disks and Wi-Fi. The older Pico W does everything except the live web, PlayStation and instant films.
 - A 2.4 GHz Wi-Fi network
 

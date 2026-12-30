@@ -288,7 +288,9 @@ short filmPlay(const FilmStage *st, FilmReport *r) {
     if(!gDir && gHave<=start) { how=FILM_LOST; goto out; }
     books=(unsigned char *)NewPtr(bsize);
     largest=MaxBlock();
-    rsize=largest-(65536L+65536L+2048)-SLACK;            /* tune.c takes 64K where it sees 128K */
+    /* tune.c takes 64K where it sees 128K. Where the Sound Manager plays it (LC, SE/30, II and
+     * later) music.c wants 64K and six buffers of 8K besides: short of that, no sound and no film. */
+    rsize=largest-(snd ? 65536L+65536L+2048 : 65536L+65536L+6*8234L+8192)-SLACK;
     if(rsize>262144L) rsize=262144L;
     rsize&=~1023L;
     if(rsize>=40960L) ring=(unsigned char *)NewPtr(rsize+SLACK);

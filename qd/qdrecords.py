@@ -352,8 +352,8 @@ class RecordsApp:
         bw = 57
         for i, (label, ident) in enumerate((("Prev", REW), ("Play" if p.paused else "Pause", PAUSE), ("Next", FWD), ("Stop", STOP))):
             dl.append({"op": "button", "x": x + i * (bw + 8), "y": 238, "w": bw, "h": 22, "label": label, "id": ident})
-        dl.append({"op": "button", "x": 16, "y": 274, "w": 86, "h": 20, "label": "The Songs", "id": SONGS})
-        dl.append({"op": "button", "x": 110, "y": 274, "w": 86, "h": 20, "label": "The Shelf", "id": BACK})
+        dl.append({"op": "button", "x": 16, "y": 274, "w": 86, "h": 20, "label": "Songs", "id": SONGS})
+        dl.append({"op": "button", "x": 110, "y": 274, "w": 86, "h": 20, "label": "Shelf", "id": BACK})
         return dl
 
     # -- events --

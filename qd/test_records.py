@@ -38,7 +38,7 @@ class Shelf(unittest.TestCase):
         self.key("Pause"); self.assertTrue(p.paused); self.key("Play"); self.key("Next"); self.assertEqual(p.at, 1)
         self.tap(400, 190); self.assertGreater(p.base, 100)
         self.tap(20, 311); h = [c for c in self.s.dl if c["op"] == "text" and c["s"] == "Home"][-1]; self.tap(h["x"] + 5, h["y"] - 4); self.assertEqual(self.s.focus, "home"); self.assertTrue(p.playing)      # it plays on
-        self.tap(392, 275); self.key("The Shelf"); self.key("MIDI"); self.assertEqual(self.s.focus, "music"); self.key("Records"); self.key("Now Playing")
+        self.tap(392, 275); self.key("Shelf"); self.key("MIDI"); self.assertEqual(self.s.focus, "music"); self.key("Records"); self.key("Now Playing")
         self.key("Stop"); self.assertFalse(p.playing); self.assertEqual(self.st()["view"], "album")
     def test_one_record_opens_itself(self):
         self.polls(); self.s.handle_line("KEY 115\n"); self.key("Solo"); self.assertEqual(self.st()["view"], "album"); self.key("Back"); self.assertEqual(self.st()["view"], "artists")

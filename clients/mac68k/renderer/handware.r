@@ -171,6 +171,6 @@ resource 'SIZE' (-1) {
     reserved,
     reserved,
     reserved,
-    1024 * 1024,     /* preferred: PROVEN on the real SE (v8/v9.1) -- the    */
-    640 * 1024       /* v9.2 bump hung at splash; do not resize casually.    */
+    1024 * 1024,     /* preferred: PROVEN on the real SE (v8/v9.1) -- the v9.2 bump hung at splash; do not resize casually. */
+    512 * 1024       /* a Mac with 2 MB has about 600K left. No films there: see small() in qdclient_net.c */
 };

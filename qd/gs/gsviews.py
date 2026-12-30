@@ -573,8 +573,8 @@ def records(app, st):
         cv.text(x, 126, T10.clip("Next: " + plain(nxt["title"]) if nxt else "Last song", w - 44), T10, 3)
         for i, (g, ident) in enumerate((("prev", REW), ("play" if p.paused else "pause", PAUSE), ("next", FWD), ("stop", STOP))):
             button(cv, x + i * 57, 134, 51, 22, "", ident, icon=gsart.mark(g, 9))
-        button(cv, 28, 164, 96, 17, "The Songs", SONGS)
-        button(cv, 130, 164, 96, 17, "The Shelf", BACK)
+        button(cv, 28, 164, 96, 17, "Songs", SONGS)
+        button(cv, 130, 164, 96, 17, "Shelf", BACK)
     return cv
 
 

@@ -3570,6 +3570,8 @@ class Session:
             if self.player is not None:          # v27: songs by way of the BlueSCSI, as films
                 self.player.can_stream = "songs" in ev.get("tags", [])
             self._set_glass("glass" in ev.get("tags", []) and self.fast)
+            for a in self.apps.values():         # a Mac with 2 MB: pages, music and the web as screenshots, no films
+                a._small = "small" in ev.get("tags", [])
             self._set_film("film" in ev.get("tags", []) and self.fast, 2 if "film2" in ev.get("tags", []) else 1)
             if self.film is not None:
                 self.udp = "udp" in ev.get("tags", [])

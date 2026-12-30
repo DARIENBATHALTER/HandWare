@@ -1584,6 +1584,8 @@ class MediaApp:
             dl += self._strip(state)
             dl.append({"op": "button", "x": 86, "y": 272, "w": 100, "h": 22,
                        "label": label, "id": WATCH_ID})
+        elif not is_track and getattr(self, "_small", False):
+            dl.append({"op": "text", "x": 92, "y": 286, "s": "Films need a Mac with 2.5 MB of memory.", "font": "geneva"})
         elif is_track or dtype in ("movie", "episode", "clip", ""):
             dl.append({"op": "button", "x": 86, "y": 272, "w": 90, "h": 22,
                        "label": "Play", "id": PLAY_ID})
@@ -1599,7 +1601,7 @@ class MediaApp:
         # _client_version before render): an older client would see the button
         # but never receive the spool ops, and the download would hang.
         nreels = (len(_flim_set(det))
-                  if (not is_track) and getattr(self, "_client_version", 4) >= 9
+                  if (not is_track) and getattr(self, "_client_version", 4) >= 9 and not getattr(self, "_small", False)
                   else 0)
         if nreels:
             dl.append({"op": "button", "x": 388, "y": 272, "w": 100, "h": 22,
