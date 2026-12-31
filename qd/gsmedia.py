@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import OrderedDict
 
@@ -54,6 +55,7 @@ class Item:
         self.token = secrets.token_hex(8)
         self.dead = self.serving = False
         self.stats = {}
+        self.ask = {}                        # what the client put behind the address: which film format it knows, how fast it is
 
 
 class Media:
@@ -132,6 +134,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.client_address[0] != "127.0.0.1":
                 return self.refuse(404)
             return self.source(it)
+        it.ask = {k: v[0][:24] for k, v in urllib.parse.parse_qs(self.path.partition("?")[2][:200]).items()}
         self.close_connection = True
         self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -139,7 +142,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         chunks = song(it, self.port()) if it.kind == "s" else movie(it, self.port())
         t0, sent, how = time.monotonic(), 0, "all of it"
         what = "%s to %s" % ({"s": "song", "m": "film"}[it.kind], self.client_address[0])
-        log("%s: asked for" % what)
+        log("%s: asked for%s" % (what, " " + " ".join("%s=%s" % (k, "".join(c for c in v if c.isalnum() or c == ".")) for k, v in sorted(it.ask.items()) if k in "vdpw") if it.ask else ""))
         it.serving = True
         try:
             first = next(chunks, None)
@@ -165,7 +168,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             it.serving = False
             chunks.close()
-            log("%s: %d KB in %.1f s, %s" % (what, sent >> 10, time.monotonic() - t0, how))
+            log("%s: %d KB in %.1f s, %s%s" % (what, sent >> 10, time.monotonic() - t0, how, told(it.stats)))
 
     # macOS lets a send buffer grow to hundreds of KB whatever SO_SNDBUF says. For a movie that would be many seconds
     # of picture made before anyone knows how fast the line is, so look at what is really still unsent.
@@ -267,6 +270,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     time.sleep(.05)
 
 
+def told(st):
+    if not st.get("frames"):
+        return ""
+    return "; format %d, %dx%d, %.1f pictures a second of film, %.0f KB/s, quality %.2f%s" % (st["format"], *st["size"], st["frames"] / max(st["film"], .1),
+        st["all"] / 1024 / max(st["film"], .1), st["quality"], ", the line gave %.0f KB/s" % (st["line"] / 1024) if st.get("line") else "")
+
+
 def fetch(url, at):
     r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "HandWare/1", "Range": "bytes=%d-" % at}), timeout=15)
     total = None
@@ -325,6 +335,7 @@ def song(it, port):
 #   F  a frame: tables, then spans.  flags: bit 0 = every block, never to be dropped, the palette set changes with it
 #      (bits 4-5: the set); bits 1-2: 256 >> n entries in the tables.
 #   E  the end
+# That is format 1. A client that puts ?v=2 behind the address gets format 2 (gsfilm.py), which is finer; H says so.
 # A picture block is 4x4 pixels: 2 bytes on each of 4 lines. The tables hold up to 256 of them, line by line:
 # 4 x entries x 2 bytes. A span is: screen address(2) code offset(2) source step(2) and then one table index per
 # block; the client jumps into a run of 80 copies of its block routine (see movie.c), so both numbers are made here.
@@ -561,7 +572,12 @@ def movie(it, port):
     aspect, sound = (it.opts["aspect"], True) if it.opts.get("live") else probe(it, port)
     if not aspect:
         return
-    bw, bh = shape(aspect)
+    num = lambda k: int(it.ask[k]) if it.ask.get(k, "").isdigit() else 0
+    fine = None
+    if num("v") >= 2:                        # programs from build 6 on
+        import gsfilm
+        fine = gsfilm if gsfilm.lib() else None
+    bw, bh = (fine or sys.modules[__name__]).shape(aspect)
     w, h, fps = bw * 4, bh * 4, 30
     seek = ["-ss", "%.3f" % it.start] if it.start > 0 else []
     src = quick(it) + ["-i", "http://127.0.0.1:%d/in/%s" % (port, it.token)]
@@ -569,11 +585,11 @@ def movie(it, port):
                 + ["-an", "-sn", "-vf", "fps=%d,scale=%d:%d:flags=area,hqdn3d=2:1.5:2.5:2,unsharp=3:3:0.5" % (fps, w, h),
                    "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], bufsize=w * h * 3)
     aud = spawn(audio_cmd(it, port, SOUND)) if sound else None
-    enc = Encoder(bw, bh)
+    enc = fine.Film(bw, bh, num("d") or 4095, num("p")) if fine else Encoder(bw, bh)
     st = it.stats
-    st.update(frames=0, bytes=0, blocks=0, keys=0, quality=1.0, size=(w, h))
+    st.update(format=2 if fine else 1, film=0.0, all=0, frames=0, bytes=0, blocks=0, keys=0, quality=1.0, size=(w, h))
     try:
-        yield chunk(b"H", 0, 0, struct.pack("<BBBBHH", bw, bh, enc.top, enc.left, SOUND, 0))
+        yield chunk(b"H", 0, 0, struct.pack("<BBBBHH", bw, bh, enc.top, enc.left, SOUND, 2 if fine else 0))
         t, at, heard, q = 0.0, 0, 0, 1.0     # t: when the next frame is due; at: source frames read; heard: samples sent
         began = None
         sent, line, mark = 0, None, None     # bytes so far; what the line carries, bytes a second, once it shows
@@ -600,15 +616,16 @@ def movie(it, port):
             now = time.monotonic()
             if began is None:
                 began = now - t
-            for kind, fl, data in parts:
-                b = chunk(kind, fl, t * 1000, data)
+            for kind, fl, *to, data in parts:
+                b = chunk(kind, fl, t * 1000 if not to or to[0] is None else to[0], data)
                 st["bytes"] += len(b)
                 sent += len(b)
                 yield b
             st["frames"] += 1
+            st["film"], st["all"] = t, sent
             if len(st.setdefault("log", [])) < 2000:
                 st["log"].append(enc.cost)
-            st["keys"] += len(parts) == 2
+            st["keys"] += parts[0][0] == b"P"
             # the lead over the clock is what lies in the socket and in the card: when it melts, send less
             lead = t - (time.monotonic() - began)
             if lead < -.5:
@@ -626,7 +643,7 @@ def movie(it, port):
             st["quality"], st["line"] = q, line
             step = max(1 / 15, ms / 1000 / SHARE / max(q, .5))
             if line:                         # what sound leaves over, and less than that until the lead is back
-                size = sum(len(d) + 8 for _, _, d in parts)
+                size = sum(len(d) + 8 for *_, d in parts)
                 step = max(step, min(1.0, size / max(1500, line * (.95 if lead > .4 else .8) - SOUND)))
             t += step
         yield chunk(b"E", 0, t * 1000)

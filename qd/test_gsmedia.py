@@ -88,5 +88,56 @@ while p < len(b):
 check("a film: chunks in order, every number inside its bounds", ok and kinds[0] == "H" and kinds[-1] == "E" and p == len(b))
 check("a cut starts a new palette set", keys >= 2, keys)
 check("frames 66 ms to 0.3 s apart", min(step[1:]) >= 66 and max(step[1:]) < 300, "%d frames in %.1f s" % (frames, last / 1000))
+# --- format 2, as movie.c of build 6 reads it: every number inside its bounds, and the picture it makes like the film
+import gsfilm as N
+check("this machine can make format 2", N.lib() is not None)
+u = m.movie(mp4); code, h, b = get(u + "?v=2&d=4095&p=2750&w=0.0.0")
+p, kinds, ok, sound, last, frames, keys, news = 0, "", True, 0, 0, 0, 0, 0
+store, glass, pal, sets, seen = np.zeros((4095, 8), np.uint8), np.zeros((200, 160), np.uint8), np.zeros((4, 64), int), np.full(200, -1), []
+while p < len(b):
+    k, fl, n, ms = b[p:p + 1], b[p + 1], *struct.unpack("<HI", b[p + 2:p + 8]); d = b[p + 8:p + 8 + n]; p += 8 + n
+    kinds += k.decode()
+    if k == b"H": bw, bh, top, left, rate, fmt = struct.unpack("<BBBBHH", d); ok &= fmt == 2 and top + bh * 4 <= 200
+    elif k == b"P": pal[fl] = np.frombuffer(d, "<u2"); ok &= n == 128 and pal[fl].max() < 4096 and fl != sets[top]
+    elif k == b"T": ok &= ms % 8 == 0 and n % 8 == 0 and 0 < n <= 32760 and ms + n <= 4095 * 8; store[ms // 8:(ms + n) // 8] = np.frombuffer(d, np.uint8).reshape(-1, 8); news += n // 8
+    elif k == b"A": sound = ms; ok &= len(d) == 1024 and 0 not in d
+    elif k == b"F":
+        ok &= n <= N.LISTS and (sound >= ms + 1000 or ms > 5700) and d[0] + d[1] <= bh; frames += ms != last or not frames; keys += fl & 1 and d[0] == 0; last = ms
+        q = 2; lists = 0
+        while q < n:
+            at, off, inc = struct.unpack("<HHH", d[q:q + 6]); q += 6
+            if at == 0: ok &= off == N.OUT and inc == 6; lists += 1; continue
+            skip = off // N.BODY; cnt = 80 - skip; a = at + 2 * skip - 0x2000; j = np.frombuffer(d[q:q + 2 * cnt], "<u2"); q += 2 * cnt
+            ok &= off % N.BODY == 0 and 0 < cnt <= 80 and (6 - 2 * skip) & 0xFFFF == inc and 0 <= a and a % 160 + 2 * cnt <= 160 and top <= a // 160 and a // 160 + 3 < top + bh * 4 and (a // 160 - top) % 4 == 0 and not (j & 7).any() and j.max() < 32760
+            glass[a // 160:a // 160 + 4, a % 160:a % 160 + 2 * cnt] = store[j >> 3].reshape(cnt, 4, 2).transpose(1, 0, 2).reshape(4, 2 * cnt)
+        ok &= q == n and lists == (d[1] if fl & 1 else 1)
+        if fl & 1: sets[top + d[0] * 4:top + (d[0] + d[1]) * 4] = fl >> 4 & 3
+        ok &= len(set(sets[top:top + bh * 4])) == 1 or d[0] + d[1] < bh
+        y = np.arange(top, top + bh * 4); v = glass[y, left * 2:(left + bw) * 2]; i = np.stack([v >> 4, v & 15], 2).reshape(len(y), -1); c = pal[sets[y][:, None], (np.arange(len(y)) % 4)[:, None] * 16 + i]
+        seen.append((ms / 1000, np.stack([c >> 8, c >> 4 & 15, c & 15], 2) * 17))
+check("format 2: chunks in order, every number inside its bounds", ok and kinds[0] == "H" and kinds[-1] == "E" and p == len(b) and keys >= 2, "%d pictures, %d shots, %d patterns" % (frames, keys, news))
+raw = subprocess.run([G.FFMPEG, "-v", "error", "-i", mp4, "-vf", "fps=30,scale=%d:%d:flags=area" % (bw * 4, bh * 4), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], capture_output=True).stdout
+raw = np.frombuffer(raw, np.uint8).reshape(-1, bh * 4, bw * 4, 3)
+def soft(x): x = x.astype(float); return sum(np.roll(np.roll(x, i, 0), j, 1) for i in (-1, 0, 1) for j in (-1, 0, 1))[2:-2, 2:-2] / 9
+e = [np.sqrt(((soft(im) - soft(raw[min(len(raw) - 1, int(t * 30 + 1e-6))])) ** 2).mean()) for t, im in seen]
+check("format 2 looks like the film (format 1 has 21 on this test card)", np.median(e) < 26, "%.1f of 255, the worst %.1f" % (np.median(e), max(e)))
+old = N._lib; N._lib = False; b1 = get(u + "?v=2")[2]; N._lib = old
+check("no compiler: format 1 for the new program as well", b1[8 + 6] == 0 and b1[:1] == b"H")
+def behind(b):
+    """The head of the next chunk lands behind the patterns of a T: how often is that place looked at before it is filled again?"""
+    p, hurt, uses, turns, was = 0, set(), 0, 0, 0
+    while p < len(b):
+        k, n, ms = b[p:p + 1], *struct.unpack("<HI", b[p + 2:p + 8]); d = b[p + 8:p + 8 + n]; p += 8 + n
+        if k == b"T": hurt -= set(range(ms // 8, (ms + n) // 8)); hurt.add((ms + n) // 8); turns += ms < was; was = ms
+        q = 2
+        while k == b"F" and q < n:
+            at, off, _ = struct.unpack("<HHH", d[q:q + 6]); q += 6; cnt = 80 - off // N.BODY if at else 0
+            uses += len(hurt & set((np.frombuffer(d[q:q + 2 * cnt], "<u2") >> 3).tolist())); q += 2 * cnt
+    return uses, turns
+deep = os.path.join(tmp, "deep.mp4")
+subprocess.run(ff + ["-f", "lavfi", "-i", "mandelbrot=size=640x360:rate=24:end_scale=.01", "-f", "lavfi", "-i", "sine=300:duration=8", "-t", "8", "-pix_fmt", "yuv420p", "-preset", "veryfast", deep], check=True)
+r = [behind(x) for x in (b, get(m.movie(deep) + "?v=2&d=700")[2], get(m.movie(deep) + "?v=2&d=1500")[2])]
+check("format 2: nothing is painted from the place behind new patterns", not sum(x[0] for x in r) and max(x[1] for x in r) > 5, "uses, times round: %s" % r)
+check("nonsense behind the address does no harm", get(u + "?v=2&d=99999999&p=x&w=%0a")[2][:1] == b"H")
 m.stop(); subprocess.run(["rm", "-r", tmp])
 print("ALL PASS" if not bad else "%d FAILED" % bad); sys.exit(bad > 0)

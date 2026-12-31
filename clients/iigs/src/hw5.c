@@ -597,7 +597,7 @@ static void idling(void)                                          /* while the c
 static char line[300];
 static int drops; static long tuneAt, upAt; static int quick;
 
-#define BUILD 5                         /* raise it, and NEWEST in gsserver.py, when an older program would miss something */
+#define BUILD 6                         /* raise it, and NEWEST in gsserver.py, when an older program would miss something */
 static void hello(void)
 {
     sprintf(line, "HELLO 5 gs5 snd=1 build=%d fw=%u.%02u slots=%d%s\n", BUILD, cardFw / 100, cardFw % 100, logo && splashUp ? nslots - 1 : nslots, filmed ? filmed : drops ? " again=drop" : "");

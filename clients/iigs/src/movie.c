@@ -10,7 +10,15 @@
  * 80 copies of that lie in a row (k = 0..79) and a span of n blocks jumps in at the (80-n)th. 60 cycles a block
  * plus the wait for the 1 MHz side. The next chunk is asked for before a frame is drawn, so the card fetches while
  * the 65816 paints. The clock is the sound (pcm_ms); a frame that comes too late is read but not drawn, unless it
- * is the start of a new shot. */
+ * is the start of a new shot.
+ *
+ * Format 2 (programs from 6 on): the patterns are not sent anew with every frame. 4095 of them stay in memory, `book`, for as long
+ * as a shot lasts; T chunks bring new ones to the places the server says, and a block is two bytes, where its pattern lies:
+ *
+ *     ldx <k      lda >B,x   sta |k,y    lda >B+2,x   sta |k+160,y   ..
+ *
+ * 53 cycles, no matter how many patterns there are. We ask for it at the end of the address (?v=2), and the H chunk says which one
+ * it is. With it goes how long this machine takes for 100 blocks, so that the server need not guess. */
 #pragma keep "movie"
 #pragma optimize 79
 #pragma lint -1
@@ -31,8 +39,11 @@
 #define PAL     ((unsigned char *)0x00E19E00L)
 #define BORDER  (*(volatile unsigned char *)0x00E0C034L)
 #define TABLES  2048
-#define BUFSZ   (TABLES + 6144 + 8)
+#define LISTS   8448                          /* format 2: the most of one F chunk */
+#define BUFSZ   (LISTS + 16)
 #define BODY    35                            /* bytes of code for a block; gsmedia.py knows it too */
+#define BODY2   30
+#define BOOK    4095                          /* patterns; behind the last there is room for the head of the next chunk */
 #define CODESZ  2900L
 #define LATE    300L                          /* ms */
 
@@ -45,8 +56,8 @@ unsigned movieShown, movieDropped, movieWait;
 #endif
 
 typedef void (*Code)(void);
-static Handle hBuf, hCode, hSave;
-static unsigned char *buf, *code;
+static Handle hBuf, hCode, hSave, hBook;
+static unsigned char *buf, *code, *book;
 static unsigned start, after;                 /* bank 0: where the lists begin, and where a list ended */
 static int offStart, offAfter;
 static unsigned char head[8];                 /* the chunk at hand */
@@ -58,9 +69,14 @@ static unsigned char *mk;
 static void e1(int a) { *mk++ = (unsigned char)a; }
 static void e2(int a, int b) { e1(a); e1(b); }
 static void e3(int a, unsigned w) { e1(a); e1(w & 0xFF); e1(w >> 8); }
-static void makeCode(void)
+static void move1(int col, unsigned at, unsigned line)       /* lda >book+at,x  sta |col+line,y */
 {
-    unsigned k, r, body, t = (unsigned)(long)buf;
+    unsigned long far = (unsigned long)book + at;
+    e1(0xBF); e3((int)(far & 0xFF), (unsigned)(far >> 8)); e3(0x99, col + line);
+}
+static void makeCode(int fmt)
+{
+    unsigned k, r, body, size = fmt == 2 ? BODY2 : BODY, t = (unsigned)(long)buf;
     mk = code;
     e2(0x8B, 0x0B);                           /*        phb  phd                 */
     e3(0xF4, 0xE1E1); e2(0xAB, 0xAB);         /*        pea $E1E1  plb plb       */
@@ -75,17 +91,18 @@ static void makeCode(void)
     e1(0x7B); e1(0x18); e2(0x65, 4);          /*        tdc  clc  adc <4         */
     e2(0x5B, 0x60);                           /*        tcd  rts                 */
     r = k;                                    /* "next" */
-    for (k = 0; k < 80; k++) {
+    if (fmt == 2) for (k = 0; k < 160; k += 2) { e2(0xA6, k); move1(k, 0, 0); move1(k, 2, 160); move1(k, 4, 320); move1(k, 6, 480); }
+    else for (k = 0; k < 80; k++) {
         e2(0xA5, k); e3(0x29, 0xFF); e2(0x0A, 0xAA);
         e1(0xBF); e2(t & 0xFF, t >> 8); e1(0);                                  e3(0x99, 2 * k);
         e1(0xBF); e2((t + 512) & 0xFF, (t + 512) >> 8); e1(0);                  e3(0x99, 2 * k + 160);
         e1(0xBF); e2((t + 1024) & 0xFF, (t + 1024) >> 8); e1(0);                e3(0x99, 2 * k + 320);
         e1(0xBF); e2((t + 1536) & 0xFF, (t + 1536) >> 8); e1(0);                e3(0x99, 2 * k + 480);
     }
-    e1(0x7B); e1(0x18); e3(0x69, 80);         /*        tdc  clc  adc #80        */
+    e1(0x7B); e1(0x18); e3(0x69, fmt == 2 ? 160 : 80);   /* tdc  clc  adc #80   */
     k = r - (unsigned)(mk - code) - 3;
     e3(0x82, k);                              /*        brl next                 */
-    while ((unsigned)(mk - code) < body + 80 * BODY + 12) e1(0xEA);
+    while ((unsigned)(mk - code) < body + 80 * size + 12) e1(0xEA);
     e1(0x7B);                                 /* out:   tdc                      */
     e2(0x2B, 0xAB);                           /*        pld plb                  */
     offAfter = (int)(mk - code) + 1;
@@ -115,6 +132,28 @@ static void draw(unsigned n, unsigned flags, unsigned len)
         at = paint(at);
         if ((i & 7) == 7) pcm_service();
     }
+}
+
+static void draw2(unsigned flags)             /* first row, rows, lists: one for all of it, or in a new shot one for each row */
+{
+    unsigned i, at = (unsigned)(long)buf + 2, n = buf[1]; unsigned char *s = SCB + top + buf[0] * 4; int y, set = (flags >> 2) & 12;
+    if (!(flags & 1)) { paint(at); return; }
+    for (i = 0; i < n; i++) {
+        for (y = 0; y < 4; y++) *s++ = (unsigned char)(set + y);
+        at = paint(at);
+        if ((i & 7) == 7) pcm_service();
+    }
+}
+static unsigned pace;                         /* microseconds for 100 blocks, measured once: black on the black screen */
+static void measure(void)
+{
+    unsigned i, r, t, *w = (unsigned *)buf;
+    memset(book, 0, 8);
+    for (r = 0; r < 40; r++) { *w++ = 0x2000 + r * 640; *w++ = 0; *w++ = 6; for (i = 0; i < 80; i++) *w++ = 0; }
+    *w++ = 0; *w++ = BODY2 * 80 + 12; *w = 6;
+    t = NOW(); while (NOW() == t) ;
+    t = NOW(); for (i = 0; i < 4; i++) paint((unsigned)(long)buf);
+    pace = (NOW() - t) * 130;                 /* 12800 blocks, a tick is 16.67 ms */
 }
 
 static void need(unsigned char *dst, unsigned n) { want = dst; left = n; }
@@ -151,24 +190,30 @@ static void blank(void)
 
 int movie_run(const char *url, Word userID, int (*hook)(int pumped))
 {
-    enum { HEAD, SOUND, PALETTE, FRAME, SHOW, TAIL };
+    enum { HEAD, SOUND, PALETTE, FRAME, SHOW, TAIL, TABLE, FRAME2 };
+    static char full[256]; static unsigned hadShown, hadDropped, hadWait; int fmt = 1; unsigned tAt = 0;
     int st = HEAD, how = MOVIE_END, r, begun = 0, over = 0, n = 0; unsigned len = 0, flags = 0, t0, tKey, tShown, border;
     long due = 0, late; unsigned char *p;
 
+    hadShown = movieShown; hadDropped = movieDropped; hadWait = movieWait;
     movieShown = movieDropped = movieWait = 0;
     tickP = (volatile unsigned long *)GetAddr(tickCnt);
     hBuf = NewHandle(BUFSZ + 256L, userID, 0xC015, (Pointer)0L);            /* bank 0, page aligned */
     if (toolerror()) { hBuf = 0; }
     hCode = NewHandle(CODESZ, userID, 0xC018, NULL); if (toolerror()) hCode = 0;
     hSave = NewHandle(32768L, userID, 0xC018, NULL); if (toolerror()) hSave = 0;
+    hBook = NewHandle(BOOK * 8L + 8, userID, 0xC018, NULL); if (toolerror()) hBook = 0;      /* without it: format 1 */
     if (!hBuf || !hCode || !hSave) { how = MOVIE_FAIL; goto out; }
-    buf = (unsigned char *)*hBuf + 256; code = (unsigned char *)*hCode;
+    buf = (unsigned char *)*hBuf + 256; code = (unsigned char *)*hCode; book = hBook ? (unsigned char *)*hBook : 0L;
     start = (unsigned)(long)buf + TABLES;
-    makeCode();
     pcm_stop();
     memcpy(*hSave, SCREEN, 32768L);
     border = BORDER; BORDER = (unsigned char)(border & 0xF0);
     blank();
+    if (book) {
+        if (!pace) { makeCode(2); measure(); }
+        sprintf(full, "%s?v=2&d=%d&p=%u&w=%u.%u.%u", url, BOOK, pace, hadShown, hadDropped, hadWait); url = full;      /* and how the last film went */
+    }
     asked = 0; card_stream_open(url, 4); need(head, 8);
     t0 = tKey = tShown = NOW();
     while (!over) {
@@ -190,7 +235,12 @@ int movie_run(const char *url, Word userID, int (*hook)(int pumped))
             switch (head[0]) {
             case 'A': st = SOUND; left = 0; break;
             case 'H': case 'P': need(buf, len); st = PALETTE; break;
+            case 'T':                         /* new patterns, to where the time would be; the head of the next chunk lands behind them */
+                tAt = (unsigned)due;
+                if (fmt != 2 || (long)tAt + len > BOOK * 8L) { how = MOVIE_FAIL; over = 1; break; }
+                need(book + tAt, len + 8); st = TABLE; break;
             case 'F':
+                if (fmt == 2) { if (len > LISTS) { how = MOVIE_FAIL; over = 1; break; } need(buf, len + 8); st = FRAME2; break; }
                 n = 256 >> ((flags >> 1) & 3);
                 if (len > BUFSZ - 8 - TABLES + n * 8) { how = MOVIE_FAIL; over = 1; break; }
                 need(buf + TABLES - n * 8, len + 8); st = FRAME;           /* and the head of the next one */
@@ -198,7 +248,7 @@ int movie_run(const char *url, Word userID, int (*hook)(int pumped))
             case 'E': pcm_finish(); st = TAIL; break;
             default: how = MOVIE_FAIL; over = 1;
             }
-            if (st == PALETTE || st == FRAME) fetch();
+            if (st >= TABLE || st == PALETTE || st == FRAME) fetch();
             break;
         case SOUND:                           /* straight into the ring of pcm.c */
             if (!begun) { pcm_begin(1); begun = 1; }
@@ -211,11 +261,18 @@ int movie_run(const char *url, Word userID, int (*hook)(int pumped))
             r = fetch();
             if (r < 0) { st = HEAD; break; }
             if (!r) break;
-            if (head[0] == 'H') { rows = buf[1]; top = buf[2]; }
+            if (head[0] == 'H') { rows = buf[1]; top = buf[2]; fmt = buf[6] == 2 ? 2 : 1; makeCode(fmt); }
             else memcpy(PAL + (flags & 3) * 128, buf, 128);
             need(head, 8); st = HEAD; fetch();
             break;
-        case FRAME:
+        case TABLE:
+            r = fetch();
+            if (r < 0) { pcm_finish(); st = TAIL; break; }
+            if (!r) break;
+            memcpy(head, book + tAt + len, 8);
+            st = HEAD;
+            goto parse;
+        case FRAME: case FRAME2:
             r = fetch();
             if (r < 0) { pcm_finish(); st = TAIL; break; }
             if (!r) break;
@@ -225,11 +282,11 @@ int movie_run(const char *url, Word userID, int (*hook)(int pumped))
              * frame: go and get it */
             late = !pcm_starting() ? pcm_ms() - due : movieShown ? LATE + 1 : 0;
             if (late < 0) break;
-            memcpy(head, buf + TABLES - n * 8 + len, 8);
+            memcpy(head, fmt == 2 ? buf + len : buf + TABLES - n * 8 + len, 8);
             if (late > movieWait && !pcm_starting()) movieWait = (unsigned)late;
             /* late is late, but a picture that moves behind the sound beats one that stands still: 2 a second at least */
             if (late > LATE && !(flags & 1) && NOW() - tShown < 30) movieDropped++;
-            else { tShown = NOW(); MARK(1); draw(n, flags, len); MARK(2); movieShown++; }
+            else { tShown = NOW(); MARK(1); if (fmt == 2) draw2(flags); else draw(n, flags, len); MARK(2); movieShown++; }
             st = HEAD;
             goto parse;
         case TAIL:
@@ -242,6 +299,7 @@ int movie_run(const char *url, Word userID, int (*hook)(int pumped))
     memcpy(SCREEN, *hSave, 32768L);
     BORDER = (unsigned char)((BORDER & 0xF0) | (border & 0x0F));
 out:
+    if (hBook) DisposeHandle(hBook);
     if (hBuf) DisposeHandle(hBuf);
     if (hCode) DisposeHandle(hCode);
     if (hSave) DisposeHandle(hSave);
@@ -383,7 +441,7 @@ void game_run(unsigned char *p, Word userID)
     if (!hBuf || !hCode || !hSave) { card_line("Q memory\n"); goto out; }
     buf = (unsigned char *)*hBuf + 256; code = (unsigned char *)*hCode;
     start = (unsigned)(long)buf + TABLES;
-    makeCode();
+    makeCode(1);
     memcpy(*hSave, SCREEN, 32768L);
     border = BORDER; BORDER = (unsigned char)(border & 0xF0);
     stage(p);

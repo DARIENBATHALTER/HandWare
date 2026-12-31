@@ -4,8 +4,8 @@
 #include <types.h>
 enum { MOVIE_END = 0, MOVIE_ESC, MOVIE_FAIL };
 /* Takes the screen, the sound and the card's stream, plays, puts the screen back, returns how it went. pcm_init()
- * and card_find() must have been called; hide the cursor first. Needs 8.3 KB of bank 0 and 38 KB elsewhere while it
- * runs. Esc or a click ends it, space holds it. `hook` (may be 0) is called on every pass, up to 100 ms apart:
+ * and card_find() must have been called; hide the cursor first. Needs 8.5 KB of bank 0 and 71 KB elsewhere while it
+ * runs (38 KB for the old format, which it asks for when there is no more). Esc or a click ends it, space holds it. `hook` (may be 0) is called on every pass, up to 100 ms apart:
  * hook(1) means card_pump() has just put a good frame in cardFrame, hook(-1) that it lost its place; otherwise
  * hook(0). A nonzero answer ends the movie as Esc does. */
 int movie_run(const char *url, Word userID, int (*hook)(int pumped));

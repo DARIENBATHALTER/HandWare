@@ -46,7 +46,7 @@ from qdrender import render as mac_render                                 # noqa
 
 VERSION = 23                                                              # what the shared apps take this client for
 MEDIA = os.environ.get("GS_MEDIA") or "http://%s:6512" % os.environ.get("HW_SERVER_ADDR", "192.168.1.50").split(":")[0]
-OLDEST, NEWEST = 3, 5                                                                # BUILD in hw5.c: an older program is told so on its screen
+OLDEST, NEWEST = 3, 6                                                                # BUILD in hw5.c: an older program is told so on its screen
 STATION = None                                                            # gsmedia.Media, when it runs in here
 log = qdserver.log
 
